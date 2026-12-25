@@ -61,10 +61,12 @@ static void extendCURowColBorder(pixel* txt, intptr_t stride, int width, int hei
     for (int y = 0; y < height; y++)
     {
 #if HIGH_BIT_DEPTH
+        // Read the edge pixels once, or the compiler cannot vectorize the loop.
+        const pixel left = txt[0], right = txt[width - 1];
         for (int x = 0; x < marginX; x++)
         {
-            txt[-marginX + x] = txt[0];
-            txt[width + x] = txt[width - 1];
+            txt[-marginX + x] = left;
+            txt[width + x] = right;
         }
 
 #else

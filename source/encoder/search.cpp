@@ -759,7 +759,7 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
 
         if (m_rdCost.m_psyRd)
         {
-            fullCost.energy = m_rdCost.psyCost(sizeIdx, fenc, mode.fencYuv->m_size, reconQt, reconQtStride);
+            fullCost.energy = m_rdCost.psyCost(sizeIdx, *mode.fencYuv, 0, fenc, reconQt, reconQtStride);
             fullCost.rdcost = m_rdCost.calcPsyRdCost(fullCost.distortion, fullCost.bits, fullCost.energy);
         }
         else if(m_rdCost.m_ssimRd)
@@ -978,7 +978,7 @@ void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDep
 
         if (m_rdCost.m_psyRd)
         {
-            tmpEnergy = m_rdCost.psyCost(sizeIdx, fenc, fencYuv->m_size, tmpRecon, tmpReconStride);
+            tmpEnergy = m_rdCost.psyCost(sizeIdx, *fencYuv, 0, fenc, tmpRecon, tmpReconStride);
             tmpCost = m_rdCost.calcPsyRdCost(tmpDist, tmpBits, tmpEnergy);
         }
         else if(m_rdCost.m_ssimRd)
@@ -1268,7 +1268,7 @@ void Search::codeIntraChromaQt(Mode& mode, const CUGeom& cuGeom, uint32_t tuDept
             outCost.distortion += m_rdCost.scaleChromaDist(chromaId, primitives.cu[sizeIdxC].sse_pp(reconQt, reconQtStride, fenc, stride));
 
             if (m_rdCost.m_psyRd)
-                outCost.energy += m_rdCost.psyCost(sizeIdxC, fenc, stride, reconQt, reconQtStride);
+                outCost.energy += m_rdCost.psyCost(sizeIdxC, *mode.fencYuv, chromaId, fenc, reconQt, reconQtStride);
             else if(m_rdCost.m_ssimRd)
                 outCost.energy += m_quant.ssimDistortion(cu, fenc, stride, reconQt, reconQtStride, log2TrSizeC, ttype, absPartIdxC);
 
@@ -1389,7 +1389,7 @@ void Search::codeIntraChromaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuD
                 uint64_t tmpCost;
                 if (m_rdCost.m_psyRd)
                 {
-                    tmpEnergy = m_rdCost.psyCost(sizeIdxC, fenc, stride, reconQt, reconQtStride);
+                    tmpEnergy = m_rdCost.psyCost(sizeIdxC, *mode.fencYuv, chromaId, fenc, reconQt, reconQtStride);
                     tmpCost = m_rdCost.calcPsyRdCost(tmpDist, tmpBits, tmpEnergy);
                 }
                 else if(m_rdCost.m_ssimRd)
@@ -1617,7 +1617,7 @@ void Search::checkIntra(Mode& intraMode, const CUGeom& cuGeom, PartSize partSize
     intraMode.coeffBits = intraMode.totalBits - intraMode.mvBits - skipFlagBits;
     const Yuv* fencYuv = intraMode.fencYuv;
     if (m_rdCost.m_psyRd)
-        intraMode.psyEnergy = m_rdCost.psyCost(cuGeom.log2CUSize - 2, fencYuv->m_buf[0], fencYuv->m_size, intraMode.reconYuv.m_buf[0], intraMode.reconYuv.m_size);
+        intraMode.psyEnergy = m_rdCost.psyCost(cuGeom.log2CUSize - 2, *fencYuv, 0, fencYuv->m_buf[0], intraMode.reconYuv.m_buf[0], intraMode.reconYuv.m_size);
     else if(m_rdCost.m_ssimRd)
         intraMode.ssimEnergy = m_quant.ssimDistortion(cu, fencYuv->m_buf[0], fencYuv->m_size, intraMode.reconYuv.m_buf[0], intraMode.reconYuv.m_size, cuGeom.log2CUSize, TEXT_LUMA, 0);
 
@@ -1842,7 +1842,7 @@ void Search::encodeIntraInInter(Mode& intraMode, const CUGeom& cuGeom)
     intraMode.coeffBits = intraMode.totalBits - intraMode.mvBits - skipFlagBits;
     const Yuv* fencYuv = intraMode.fencYuv;
     if (m_rdCost.m_psyRd)
-        intraMode.psyEnergy = m_rdCost.psyCost(cuGeom.log2CUSize - 2, fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size);
+        intraMode.psyEnergy = m_rdCost.psyCost(cuGeom.log2CUSize - 2, *fencYuv, 0, fencYuv->m_buf[0], reconYuv->m_buf[0], reconYuv->m_size);
     else if(m_rdCost.m_ssimRd)
         intraMode.ssimEnergy = m_quant.ssimDistortion(cu, fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size, cuGeom.log2CUSize, TEXT_LUMA, 0);
 
@@ -5062,7 +5062,7 @@ void Search::encodeResAndCalcRdSkipCU(Mode& interMode)
     interMode.coeffBits = 0;
     interMode.totalBits = interMode.mvBits + skipFlagBits;
     if (m_rdCost.m_psyRd)
-        interMode.psyEnergy = m_rdCost.psyCost(part, fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size);
+        interMode.psyEnergy = m_rdCost.psyCost(part, *fencYuv, 0, fencYuv->m_buf[0], reconYuv->m_buf[0], reconYuv->m_size);
     else if(m_rdCost.m_ssimRd)
         interMode.ssimEnergy = m_quant.ssimDistortion(cu, fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size, cu.m_log2CUSize[0], TEXT_LUMA, 0);
 
@@ -5139,7 +5139,7 @@ void Search::encodeResAndCalcRdInterCU(Mode& interMode, const CUGeom& cuGeom)
         uint32_t cbf0Energy; uint64_t cbf0Cost;
         if (m_rdCost.m_psyRd)
         {
-            cbf0Energy = m_rdCost.psyCost(log2CUSize - 2, fencYuv->m_buf[0], fencYuv->m_size, predYuv->m_buf[0], predYuv->m_size);
+            cbf0Energy = m_rdCost.psyCost(log2CUSize - 2, *fencYuv, 0, fencYuv->m_buf[0], predYuv->m_buf[0], predYuv->m_size);
             cbf0Cost = m_rdCost.calcPsyRdCost(cbf0Dist, cbf0Bits, cbf0Energy);
         }
         else if(m_rdCost.m_ssimRd)
@@ -5214,7 +5214,7 @@ void Search::encodeResAndCalcRdInterCU(Mode& interMode, const CUGeom& cuGeom)
         interMode.distortion += bestChromaDist;
     }
     if (m_rdCost.m_psyRd)
-        interMode.psyEnergy = m_rdCost.psyCost(sizeIdx, fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size);
+        interMode.psyEnergy = m_rdCost.psyCost(sizeIdx, *fencYuv, 0, fencYuv->m_buf[0], reconYuv->m_buf[0], reconYuv->m_size);
     else if(m_rdCost.m_ssimRd)
         interMode.ssimEnergy = m_quant.ssimDistortion(cu, fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size, cu.m_log2CUSize[0], TEXT_LUMA, 0);
 
@@ -5551,7 +5551,7 @@ void Search::estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPa
         sse_t zeroDistY = primitives.cu[partSize].sse_pp(fenc, fencYuv->m_size, mode.predYuv.getLumaAddr(absPartIdx), mode.predYuv.m_size);
         uint32_t zeroEnergyY = 0;
         if (m_rdCost.m_psyRd)
-            zeroEnergyY = m_rdCost.psyCost(partSize, fenc, fencYuv->m_size, mode.predYuv.getLumaAddr(absPartIdx), mode.predYuv.m_size);
+            zeroEnergyY = m_rdCost.psyCost(partSize, *fencYuv, 0, fenc, mode.predYuv.getLumaAddr(absPartIdx), mode.predYuv.m_size);
         else if(m_rdCost.m_ssimRd)
             zeroEnergyY = m_quant.ssimDistortion(cu, fenc, fencYuv->m_size, mode.predYuv.getLumaAddr(absPartIdx), mode.predYuv.m_size, log2TrSize, TEXT_LUMA, absPartIdx);
 
@@ -5577,7 +5577,7 @@ void Search::estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPa
             uint32_t nonZeroEnergyY = 0; uint64_t singleCostY = 0;
             if (m_rdCost.m_psyRd)
             {
-                nonZeroEnergyY = m_rdCost.psyCost(partSize, fenc, fencYuv->m_size, curReconY, strideReconY);
+                nonZeroEnergyY = m_rdCost.psyCost(partSize, *fencYuv, 0, fenc, curReconY, strideReconY);
                 singleCostY = m_rdCost.calcPsyRdCost(nonZeroDistY, nzCbfBitsY + singleBits[TEXT_LUMA][0], nonZeroEnergyY);
             }
             else if(m_rdCost.m_ssimRd)
@@ -5672,7 +5672,7 @@ void Search::estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPa
 
                     // Assuming zero residual 
                     if (m_rdCost.m_psyRd)
-                        zeroEnergyC = m_rdCost.psyCost(partSizeC, fenc, fencYuv->m_csize, mode.predYuv.getChromaAddr(chromaId, absPartIdxC), mode.predYuv.m_csize);
+                        zeroEnergyC = m_rdCost.psyCost(partSizeC, *fencYuv, chromaId, fenc, mode.predYuv.getChromaAddr(chromaId, absPartIdxC), mode.predYuv.m_csize);
                     else if(m_rdCost.m_ssimRd)
                         zeroEnergyC = m_quant.ssimDistortion(cu, fenc, fencYuv->m_csize, mode.predYuv.getChromaAddr(chromaId, absPartIdxC), mode.predYuv.m_csize, log2TrSizeC, (TextType)chromaId, absPartIdxC);
 
@@ -5695,7 +5695,7 @@ void Search::estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPa
                         uint32_t nonZeroEnergyC = 0; uint64_t singleCostC = 0;
                         if (m_rdCost.m_psyRd)
                         {
-                            nonZeroEnergyC = m_rdCost.psyCost(partSizeC, fenc, fencYuv->m_csize, curReconC, strideReconC);
+                            nonZeroEnergyC = m_rdCost.psyCost(partSizeC, *fencYuv, chromaId, fenc, curReconC, strideReconC);
                             singleCostC = m_rdCost.calcPsyRdCost(nonZeroDistC, nzCbfBitsC + singleBits[chromaId][tuIterator.section], nonZeroEnergyC);
                         }
                         else if(m_rdCost.m_ssimRd)
@@ -5801,7 +5801,7 @@ void Search::estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPa
 
                 if (m_rdCost.m_psyRd)
                 {
-                    nonZeroEnergyY = m_rdCost.psyCost(partSize, fenc, fencYuv->m_size, m_tsRecon, trSize);
+                    nonZeroEnergyY = m_rdCost.psyCost(partSize, *fencYuv, 0, fenc, m_tsRecon, trSize);
                     singleCostY = m_rdCost.calcPsyRdCost(nonZeroDistY, skipSingleBitsY, nonZeroEnergyY);
                 }
                 else if(m_rdCost.m_ssimRd)
@@ -5879,7 +5879,7 @@ void Search::estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPa
                         nonZeroDistC = m_rdCost.scaleChromaDist(chromaId, primitives.cu[partSizeC].sse_pp(fenc, fencYuv->m_csize, m_tsRecon, trSizeC));
                         if (m_rdCost.m_psyRd)
                         {
-                            nonZeroEnergyC = m_rdCost.psyCost(partSizeC, fenc, fencYuv->m_csize, m_tsRecon, trSizeC);
+                            nonZeroEnergyC = m_rdCost.psyCost(partSizeC, *fencYuv, chromaId, fenc, m_tsRecon, trSizeC);
                             singleCostC = m_rdCost.calcPsyRdCost(nonZeroDistC, singleBits[chromaId][tuIterator.section], nonZeroEnergyC);
                         }
                         else if(m_rdCost.m_ssimRd)

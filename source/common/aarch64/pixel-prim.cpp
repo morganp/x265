@@ -1825,6 +1825,49 @@ int psyCost_pp_neon(const pixel *source, intptr_t sstride, const pixel *recon, i
     }
 }
 
+// Same as pixelavg_pp followed by satd, without going through memory.
+int satd_avg_8x8_neon(const pixel *fenc, intptr_t fencstride, const pixel *src0, intptr_t sstride0,
+                      const pixel *src1, intptr_t sstride1)
+{
+    int16x8_t diff[8];
+    uint16x8_t out[2];
+
+    for (int y = 0; y < 8; y++)
+    {
+#if HIGH_BIT_DEPTH
+        const uint16x8_t avg = vrhaddq_u16(vld1q_u16(src0 + y * sstride0), vld1q_u16(src1 + y * sstride1));
+        diff[y] = vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(fenc + y * fencstride), avg));
+#else
+        const uint8x8_t avg = vrhadd_u8(vld1_u8(src0 + y * sstride0), vld1_u8(src1 + y * sstride1));
+        diff[y] = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(fenc + y * fencstride), avg));
+#endif
+    }
+
+    hadamard_4x4_quad(diff, out);
+
+    return vaddvq_u32(vpadalq_u16(vpaddlq_u16(out[0]), out[1]));
+}
+
+// Mode decision compares many reconstructions with the same source block, so the source energy is kept.
+template<int size>
+int psyCost_cached_neon(int32_t *sourceEnergy, const pixel *source, intptr_t sstride, const pixel *recon,
+                        intptr_t rstride)
+{
+    const int dim = 1 << (size + 2);
+    uint32_t totEnergy = 0;
+
+    for (int i = 0; i < dim; i += 8, sourceEnergy += PSY_ENERGY_STRIDE)
+    {
+        for (int j = 0; j < dim; j += 8)
+        {
+            if (sourceEnergy[j >> 3] == PSY_ENERGY_UNKNOWN)
+                sourceEnergy[j >> 3] = calc_energy_8x8(source + i * sstride + j, sstride);
+
+            totEnergy += abs(sourceEnergy[j >> 3] - calc_energy_8x8(recon + i * rstride + j, rstride));
+        }
+    }
+    return totEnergy;
+}
 
 template<int w, int h>
 // Calculate sa8d in blocks of 8x8
@@ -2050,6 +2093,8 @@ namespace X265_NS
 
 void setupPixelPrimitives_neon(EncoderPrimitives &p)
 {
+    p.satd_avg_8x8 = satd_avg_8x8_neon;
+
 #define LUMA_PU(W, H) \
     p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
     p.pu[LUMA_ ## W ## x ## H].addAvg[NONALIGNED] = addAvg_neon<W, H>; \
@@ -2084,6 +2129,7 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shl[NONALIGNED] = cpy1Dto2D_shl_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shl[ALIGNED] = cpy1Dto2D_shl_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].psy_cost_pp   = psyCost_pp_neon<BLOCK_ ## W ## x ## H>; \
+    p.cu[BLOCK_ ## W ## x ## H].psy_cost_cached = psyCost_cached_neon<BLOCK_ ## W ## x ## H>; \
     p.cu[BLOCK_ ## W ## x ## H].transpose     = transpose_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].var           = pixel_var_neon<W>;
 #else  // !HIGH_BIT_DEPTH
@@ -2103,6 +2149,7 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shl[ALIGNED] = cpy1Dto2D_shl_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shr = cpy1Dto2D_shr_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].psy_cost_pp   = psyCost_pp_neon<BLOCK_ ## W ## x ## H>; \
+    p.cu[BLOCK_ ## W ## x ## H].psy_cost_cached = psyCost_cached_neon<BLOCK_ ## W ## x ## H>; \
     p.cu[BLOCK_ ## W ## x ## H].transpose     = transpose_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].var           = pixel_var_neon<W>;
 #endif // HIGH_BIT_DEPTH

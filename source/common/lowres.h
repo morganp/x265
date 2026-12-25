@@ -104,6 +104,10 @@ struct ReferencePlanes
             int qmvy = qmv.y + (qmv.y & 1);
             int hpelB = (qmvy & 2) | ((qmvx & 2) >> 1);
             pixel *frefB = plane[hpelB] + blockOffset + (qmvx >> 2) + (qmvy >> 2) * YStride;
+#if X265_ARCH_ARM64
+            if (comp == primitives.pu[LUMA_8x8].satd)
+                return primitives.satd_avg_8x8(fenc, FENC_STRIDE, frefA, YStride, frefB, YStride);
+#endif
             primitives.pu[LUMA_8x8].pixelavg_pp[NONALIGNED](subpelbuf, 8, frefA, YStride, frefB, YStride, 32);
             return comp(fenc, FENC_STRIDE, subpelbuf, 8);
         }

@@ -40,6 +40,10 @@ class Yuv
 public:
     pixel*   m_buf[3];
 
+    /* Energy of the 8x8 blocks of each plane, for source CUs only and NULL otherwise. Filled on demand by
+     * psy_cost_cached. Threads that share a CU can both fill an entry, but with the same value. */
+    int32_t (*m_srcEnergy)[PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE];
+
     uint32_t m_size;
     uint32_t m_csize;
     int      m_part;         // cached partition enum size
@@ -53,6 +57,10 @@ public:
 
     bool   create(uint32_t size, int csp);
     void   destroy();
+
+    // Keep source energies for this buffer
+    bool   createSrcEnergy();
+    void   resetSrcEnergy();
 
     // Copy YUV buffer to picture buffer
     void   copyToPicYuv(PicYuv& destPicYuv, uint32_t cuAddr, uint32_t absPartIdx) const;

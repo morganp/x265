@@ -4326,7 +4326,6 @@ void CostEstimateGroup::estimateCUCost(LookaheadTLD& tld, int cuX, int cuY, int 
             mvp = 0;
         else
         {
-            ALIGN_VAR_32(pixel, subpelbuf[X265_LOWRES_CU_SIZE * X265_LOWRES_CU_SIZE]);
             int mvpcost = MotionEstimate::COST_MAX;
 
             /* measure SATD cost of each neighbor MV (estimating merge analysis)
@@ -4334,9 +4333,7 @@ void CostEstimateGroup::estimateCUCost(LookaheadTLD& tld, int cuX, int cuY, int 
              * mvc[] candidates are measured here, none are passed to motionEstimate */
             for (int idx = 0; idx < numc; idx++)
             {
-                intptr_t stride = X265_LOWRES_CU_SIZE;
-                pixel *src = fref->lowresMC(pelOffset, mvc[idx], subpelbuf, stride, hme);
-                int cost = tld.me.bufSATD(src, stride);
+                int cost = tld.me.lowresSATD(fref, pelOffset, mvc[idx], hme);
                 COPY2_IF_LT(mvpcost, cost, mvp, mvc[idx]);
                 /* Except for mv0 case, everyting else is likely to have enough residual to not trigger the skip. */
                 if (!mvp.notZero() && bBidir)
@@ -4371,15 +4368,12 @@ void CostEstimateGroup::estimateCUCost(LookaheadTLD& tld, int cuX, int cuY, int 
         intptr_t stride0 = X265_LOWRES_CU_SIZE, stride1 = X265_LOWRES_CU_SIZE;
         pixel *src0 = fref0->lowresMC(pelOffset, fenc->lowresMvs[0][listDist[0]][cuXY], subpelbuf0, stride0, 0);
         pixel *src1 = fref1->lowresMC(pelOffset, fenc->lowresMvs[1][listDist[1]][cuXY], subpelbuf1, stride1, 0);
-        ALIGN_VAR_32(pixel, ref[X265_LOWRES_CU_SIZE * X265_LOWRES_CU_SIZE]);
-        primitives.pu[LUMA_8x8].pixelavg_pp[NONALIGNED](ref, X265_LOWRES_CU_SIZE, src0, stride0, src1, stride1, 32);
-        int bicost = tld.me.bufSATD(ref, X265_LOWRES_CU_SIZE);
+        int bicost = tld.me.avgSATD(src0, stride0, src1, stride1);
         COPY2_IF_LT(bcost, bicost, listused, 3);
         /* coloc candidate */
         src0 = fref0->lowresPlane[0] + pelOffset;
         src1 = fref1->lowresPlane[0] + pelOffset;
-        primitives.pu[LUMA_8x8].pixelavg_pp[NONALIGNED](ref, X265_LOWRES_CU_SIZE, src0, fref0->lumaStride, src1, fref1->lumaStride, 32);
-        bicost = tld.me.bufSATD(ref, X265_LOWRES_CU_SIZE);
+        bicost = tld.me.avgSATD(src0, fref0->lumaStride, src1, fref1->lumaStride);
         COPY2_IF_LT(bcost, bicost, listused, 3);
         bcost += lowresPenalty;
     }

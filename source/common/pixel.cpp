@@ -765,6 +765,39 @@ int psyCost_pp(const pixel* source, intptr_t sstride, const pixel* recon, intptr
     }
 }
 
+static int satd_avg_8x8(const pixel* fenc, intptr_t fencstride, const pixel* src0, intptr_t sstride0, const pixel* src1, intptr_t sstride1)
+{
+    pixel avg[8 * 8];
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            avg[y * 8 + x] = (pixel)((src0[y * sstride0 + x] + src1[y * sstride1 + x] + 1) >> 1);
+
+    return satd8<8, 8>(fenc, fencstride, avg, 8);
+}
+
+template<int size>
+int psyCost_cached(int32_t* sourceEnergy, const pixel* source, intptr_t sstride, const pixel* recon, intptr_t rstride)
+{
+    static pixel zeroBuf[8] /* = { 0 } */;
+    const int dim = 1 << (size + 2);
+    uint32_t totEnergy = 0;
+
+    for (int i = 0; i < dim; i += 8, sourceEnergy += PSY_ENERGY_STRIDE)
+    {
+        for (int j = 0; j < dim; j += 8)
+        {
+            if (sourceEnergy[j >> 3] == PSY_ENERGY_UNKNOWN)
+                sourceEnergy[j >> 3] = sa8d_8x8(source + i * sstride + j, sstride, zeroBuf, 0) -
+                                       (sad<8, 8>(source + i * sstride + j, sstride, zeroBuf, 0) >> 2);
+            int reconEnergy = sa8d_8x8(recon + i * rstride + j, rstride, zeroBuf, 0) -
+                              (sad<8, 8>(recon + i * rstride + j, rstride, zeroBuf, 0) >> 2);
+
+            totEnergy += abs(sourceEnergy[j >> 3] - reconEnergy);
+        }
+    }
+    return totEnergy;
+}
+
 template<int bx, int by>
 void blockcopy_pp_c(pixel* a, intptr_t stridea, const pixel* b, intptr_t strideb)
 {
@@ -1076,6 +1109,7 @@ void setupPixelPrimitives_c(EncoderPrimitives &p)
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shl[ALIGNED] = cpy1Dto2D_shl<W>; \
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shr = cpy1Dto2D_shr<W>; \
     p.cu[BLOCK_ ## W ## x ## H].psy_cost_pp   = psyCost_pp<BLOCK_ ## W ## x ## H>; \
+    p.cu[BLOCK_ ## W ## x ## H].psy_cost_cached = psyCost_cached<BLOCK_ ## W ## x ## H>; \
     p.cu[BLOCK_ ## W ## x ## H].transpose     = transpose<W>; \
     p.cu[BLOCK_ ## W ## x ## H].ssd_s[NONALIGNED]         = pixel_ssd_s_c<W>; \
     p.cu[BLOCK_ ## W ## x ## H].ssd_s[ALIGNED] = pixel_ssd_s_c<W>; \
@@ -1341,6 +1375,7 @@ void setupPixelPrimitives_c(EncoderPrimitives &p)
     p.frameInitLowres = frame_init_lowres_core;
     p.frameInitLowerRes = frame_init_lowres_core;
     p.ssim_4x4x2_core = ssim_4x4x2_core;
+    p.satd_avg_8x8 = satd_avg_8x8;
     p.ssim_end_4 = ssim_end_4;
 
     p.planecopy_cp = planecopy_cp_c;

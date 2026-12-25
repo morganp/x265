@@ -170,6 +170,20 @@ void intra_pred_ang_neon(pixel *dst, intptr_t dstStride, const pixel *srcPix0, i
                         vst1_u8(dst_u8 + y * dstStride + x, res);
                     }
                 }
+                else if (width >= 8 && X265_DEPTH == 10)
+                {
+                    // The weighted sum is at most 32 * 1023, so 16 bits are enough.
+                    const uint16_t *ref_u16 = (const uint16_t *)ref + offset;
+                    uint16_t *dst_u16 = (uint16_t *)dst + y * dstStride;
+                    const uint16x8_t f0 = vdupq_n_u16(32 - fraction);
+                    const uint16x8_t f1 = vdupq_n_u16(fraction);
+                    for (int x = 0; x < width; x += 8)
+                    {
+                        uint16x8_t sum = vmulq_u16(vld1q_u16(ref_u16 + x), f0);
+                        sum = vmlaq_u16(sum, vld1q_u16(ref_u16 + x + 1), f1);
+                        vst1q_u16(dst_u16 + x, vrshrq_n_u16(sum, 5));
+                    }
+                }
                 else if (width >= 4 && sizeof(pixel) == 2)
                 {
                     // We have to cast to the 'real' type so that this block
@@ -281,124 +295,44 @@ void all_angs_pred_neon(pixel *dest, pixel *refPix, pixel *filtPix, int bLuma)
     }
 }
 
+#if X265_DEPTH == 10
+// The sum is at most 64 * 1023 for a 32x32 block, which fits in 16 bits.
 template<int log2Size>
-void planar_pred_neon(pixel * dst, intptr_t dstStride, const pixel * srcPix, int /*dirMode*/, int /*bFilter*/)
+void intra_pred_planar_neon(pixel *dst, intptr_t dstStride, const pixel *srcPix, int /*dirMode*/, int /*bFilter*/)
 {
-    const int blkSize = 1 << log2Size;
+    const int size = 1 << log2Size;
+    const int vectors = size >= 8 ? size / 8 : 1;
+    const pixel *above = srcPix + 1;
+    const pixel *left = srcPix + 2 * size + 1;
+    const uint16x8_t bottomLeft = vdupq_n_u16(left[size]);
+    static const uint16_t indices[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 
-    const pixel* above = srcPix + 1;
-    const pixel* left = srcPix + (2 * blkSize + 1);
-
-    switch (blkSize) {
-    case 8:
+    // Every row adds the same step to the part that does not depend on the left pixel.
+    uint16x8_t sum[4], step[4], leftWeight[4];
+    for (int i = 0; i < vectors; i++)
     {
-        const uint16_t log2SizePlusOne = log2Size + 1;
-        uint16x8_t blkSizeVec = vdupq_n_u16(blkSize);
-        uint16x8_t topRight = vdupq_n_u16(above[blkSize]);
-        uint16_t bottomLeft = left[blkSize];
-        uint16x8_t oneVec = vdupq_n_u16(1);
-        uint16x8_t blkSizeSubOneVec = vdupq_n_u16(blkSize - 1);
+        const uint16x8_t x = vaddq_u16(vld1q_u16(indices), vdupq_n_u16((uint16_t)(8 * i)));
+        const uint16x8_t top = vld1q_u16(above + 8 * i);
+        leftWeight[i] = vsubq_u16(vdupq_n_u16(size - 1), x);
+        step[i] = vsubq_u16(bottomLeft, top);
+        sum[i] = vmlaq_n_u16(bottomLeft, vaddq_u16(x, vdupq_n_u16(1)), above[size]);
+        sum[i] = vmlaq_n_u16(sum[i], top, size - 1);
+    }
 
-        for (int y = 0; y < blkSize; y++) {
-            // (blkSize - 1 - y)
-            uint16x8_t vlkSizeYVec = vdupq_n_u16(blkSize - 1 - y);
-            // (y + 1) * bottomLeft
-            uint16x8_t bottomLeftYVec = vdupq_n_u16((y + 1) * bottomLeft);
-            // left[y]
-            uint16x8_t leftYVec = vdupq_n_u16(left[y]);
-
-            for (int x = 0; x < blkSize; x += 8) {
-                int idx = y * dstStride + x;
-                uint16x8_t xvec = { (uint16_t)(x + 0), (uint16_t)(x + 1),
-                                    (uint16_t)(x + 2), (uint16_t)(x + 3),
-                                    (uint16_t)(x + 4), (uint16_t)(x + 5),
-                                    (uint16_t)(x + 6), (uint16_t)(x + 7) };
-
-                // (blkSize - 1 - y) * above[x]
-                uint16x8_t aboveVec = { (uint16_t)(above[x + 0]),
-                                        (uint16_t)(above[x + 1]),
-                                        (uint16_t)(above[x + 2]),
-                                        (uint16_t)(above[x + 3]),
-                                        (uint16_t)(above[x + 4]),
-                                        (uint16_t)(above[x + 5]),
-                                        (uint16_t)(above[x + 6]),
-                                        (uint16_t)(above[x + 7]) };
-
-                aboveVec = vmulq_u16(aboveVec, vlkSizeYVec);
-
-                // (blkSize - 1 - x) * left[y]
-                uint16x8_t first = vsubq_u16(blkSizeSubOneVec, xvec);
-                first = vmulq_u16(first, leftYVec);
-
-                // (x + 1) * topRight
-                uint16x8_t second = vaddq_u16(xvec, oneVec);
-                second = vmulq_u16(second, topRight);
-
-                uint16x8_t resVec = vaddq_u16(first, second);
-                resVec = vaddq_u16(resVec, aboveVec);
-                resVec = vaddq_u16(resVec, bottomLeftYVec);
-                resVec = vaddq_u16(resVec, blkSizeVec);
-                resVec = vshrq_n_u16(resVec, log2SizePlusOne);
-
-                for (int i = 0; i < 8; i++)
-                    dst[idx + i] = (pixel)resVec[i];
+    for (int y = 0; y < size; y++, dst += dstStride)
+    {
+        for (int i = 0; i < vectors; i++)
+        {
+            const uint16x8_t d = vrshrq_n_u16(vmlaq_n_u16(sum[i], leftWeight[i], left[y]), log2Size + 1);
+            if (size == 4)
+                vst1_u16(dst, vget_low_u16(d));
+            else
+                vst1q_u16(dst + 8 * i, d);
+            sum[i] = vaddq_u16(sum[i], step[i]);
+        }
     }
 }
-        }
-    break;
-    case 4:
-    case 32:
-    case 16:
-    {
-        const uint32_t log2SizePlusOne = log2Size + 1;
-        uint32x4_t blkSizeVec = vdupq_n_u32(blkSize);
-        uint32x4_t topRight = vdupq_n_u32(above[blkSize]);
-        uint32_t bottomLeft = left[blkSize];
-        uint32x4_t oneVec = vdupq_n_u32(1);
-        uint32x4_t blkSizeSubOneVec = vdupq_n_u32(blkSize - 1);
-
-        for (int y = 0; y < blkSize; y++) {
-            // (blkSize - 1 - y)
-            uint32x4_t vlkSizeYVec = vdupq_n_u32(blkSize - 1 - y);
-            // (y + 1) * bottomLeft
-            uint32x4_t bottomLeftYVec = vdupq_n_u32((y + 1) * bottomLeft);
-            // left[y]
-            uint32x4_t leftYVec = vdupq_n_u32(left[y]);
-
-            for (int x = 0; x < blkSize; x += 4) {
-                int idx = y * dstStride + x;
-                uint32x4_t xvec = { (uint32_t)(x + 0), (uint32_t)(x + 1),
-                                    (uint32_t)(x + 2), (uint32_t)(x + 3) };
-
-                // (blkSize - 1 - y) * above[x]
-                uint32x4_t aboveVec = { (uint32_t)(above[x + 0]),
-                                        (uint32_t)(above[x + 1]),
-                                        (uint32_t)(above[x + 2]),
-                                        (uint32_t)(above[x + 3]) };
-                aboveVec = vmulq_u32(aboveVec, vlkSizeYVec);
-
-                // (blkSize - 1 - x) * left[y]
-                uint32x4_t first = vsubq_u32(blkSizeSubOneVec, xvec);
-                first = vmulq_u32(first, leftYVec);
-
-                // (x + 1) * topRight
-                uint32x4_t second = vaddq_u32(xvec, oneVec);
-                second = vmulq_u32(second, topRight);
-
-                uint32x4_t resVec = vaddq_u32(first, second);
-                resVec = vaddq_u32(resVec, aboveVec);
-                resVec = vaddq_u32(resVec, bottomLeftYVec);
-                resVec = vaddq_u32(resVec, blkSizeVec);
-                resVec = vshrq_n_u32(resVec, log2SizePlusOne);
-
-                for (int i = 0; i < 4; i++)
-                    dst[idx + i] = (pixel)resVec[i];
-            }
-        }
-    }
-    break;
-        }
-}
+#endif
 
 #if !HIGH_BIT_DEPTH
 void intra_pred_planar4_neon(pixel *dst, intptr_t dstStride, const pixel *srcPix,
@@ -711,6 +645,11 @@ void setupIntraPrimitives_neon(EncoderPrimitives &p)
     p.cu[BLOCK_8x8].intra_pred[PLANAR_IDX] = PFX(intra_pred_planar8_neon);
     p.cu[BLOCK_16x16].intra_pred[PLANAR_IDX] = PFX(intra_pred_planar16_neon);
     p.cu[BLOCK_32x32].intra_pred[PLANAR_IDX] = intra_pred_planar32_neon;
+#elif X265_DEPTH == 10
+    p.cu[BLOCK_4x4].intra_pred[PLANAR_IDX] = intra_pred_planar_neon<2>;
+    p.cu[BLOCK_8x8].intra_pred[PLANAR_IDX] = intra_pred_planar_neon<3>;
+    p.cu[BLOCK_16x16].intra_pred[PLANAR_IDX] = intra_pred_planar_neon<4>;
+    p.cu[BLOCK_32x32].intra_pred[PLANAR_IDX] = intra_pred_planar_neon<5>;
 #endif
 
     p.cu[BLOCK_4x4].intra_pred[DC_IDX] = intra_pred_dc_neon<4>;

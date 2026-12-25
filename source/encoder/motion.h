@@ -88,6 +88,21 @@ public:
 
     inline int bufSATD(const pixel* fref, intptr_t stride) { return satd(fencPUYuv.m_buf[0], FENC_STRIDE, fref, stride); }
 
+    /* SATD of a lowres block at a quarter-pel vector */
+    inline int lowresSATD(ReferencePlanes* ref, intptr_t offset, const MV& mv, bool hme) { return ref->lowresQPelCost(fencPUYuv.m_buf[0], offset, mv, satd, hme); }
+
+    /* SATD of an 8x8 block against the average of two blocks */
+    inline int avgSATD(const pixel* src0, intptr_t stride0, const pixel* src1, intptr_t stride1)
+    {
+#if X265_ARCH_ARM64
+        return primitives.satd_avg_8x8(fencPUYuv.m_buf[0], FENC_STRIDE, src0, stride0, src1, stride1);
+#else
+        ALIGN_VAR_32(pixel, avg[8 * 8]);
+        primitives.pu[LUMA_8x8].pixelavg_pp[NONALIGNED](avg, 8, src0, stride0, src1, stride1, 32);
+        return bufSATD(avg, 8);
+#endif
+    }
+
     inline int bufChromaSATD(const Yuv& refYuv, int puPartIdx)
     {
         return chromaSatd(refYuv.getCbAddr(puPartIdx), refYuv.m_csize, fencPUYuv.m_buf[1], fencPUYuv.m_csize) +

@@ -57,6 +57,24 @@ static inline int8x16_t signOf_neon(const pixel *a, const pixel *b)
 namespace X265_NS {
 void setupSaoPrimitives_neon(EncoderPrimitives &p);
 
+void saoCuStatsBO_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
+                       int endX, int endY, int32_t *stats, int32_t *count);
+void saoCuStatsE0_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
+                       int endX, int endY, int32_t *stats, int32_t *count);
+void saoCuStatsE1_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
+                       int8_t *upBuff1, int endX, int endY, int32_t *stats,
+                       int32_t *count);
+void saoCuStatsE2_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
+                       int8_t *upBuff1, int8_t *upBufft, int endX, int endY,
+                       int32_t *stats, int32_t *count);
+void saoCuStatsE3_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
+                       int8_t *upBuff1, int endX, int endY, int32_t *stats,
+                       int32_t *count);
+
+#ifdef HAVE_NEON_DOTPROD
+void setupSaoPrimitives_neon_dotprod(EncoderPrimitives &p);
+#endif
+
 #if defined(HAVE_SVE) && HAVE_SVE_BRIDGE
 void setupSaoPrimitives_sve(EncoderPrimitives &p);
 #endif

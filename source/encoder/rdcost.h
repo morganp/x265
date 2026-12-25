@@ -27,6 +27,7 @@
 
 #include "common.h"
 #include "slice.h"
+#include "yuv.h"
 
 namespace X265_NS {
 // private namespace
@@ -108,6 +109,21 @@ public:
     /* return the difference in energy between the source block and the recon block */
     inline int psyCost(int size, const pixel* source, intptr_t sstride, const pixel* recon, intptr_t rstride) const
     {
+        return primitives.cu[size].psy_cost_pp(source, sstride, recon, rstride);
+    }
+
+    /* same, for a source block inside plane 0 to 2 of fencYuv */
+    inline int psyCost(int size, const Yuv& fencYuv, int plane, const pixel* source, const pixel* recon, intptr_t rstride) const
+    {
+        const uint32_t sstride = plane ? fencYuv.m_csize : fencYuv.m_size;
+        if (fencYuv.m_srcEnergy && size > BLOCK_4x4)
+        {
+            const uint32_t offset = (uint32_t)(source - fencYuv.m_buf[plane]);
+            const uint32_t blkX = (offset & (sstride - 1)) >> 3;
+            const uint32_t blkY = offset / sstride >> 3;
+            return primitives.cu[size].psy_cost_cached(fencYuv.m_srcEnergy[plane] + blkY * PSY_ENERGY_STRIDE + blkX,
+                                                       source, sstride, recon, rstride);
+        }
         return primitives.cu[size].psy_cost_pp(source, sstride, recon, rstride);
     }
 

@@ -130,6 +130,12 @@ enum IntegralSize
     NUM_INTEGRAL_SIZE
 };
 
+// Source energy per 8x8 block for psy_cost_cached, in rows of 8 entries.
+#define PSY_ENERGY_STRIDE  8
+#define PSY_ENERGY_UNKNOWN INT32_MIN
+
+typedef int  (*psyCostCached_t)(int32_t* sourceEnergy, const pixel* source, intptr_t sstride, const pixel* recon, intptr_t rstride);
+typedef int  (*satdAvg_t)(const pixel* fenc, intptr_t fencstride, const pixel* src0, intptr_t sstride0, const pixel* src1, intptr_t sstride1);
 typedef int  (*pixelcmp_t)(const pixel* fenc, intptr_t fencstride, const pixel* fref, intptr_t frefstride); // fenc is aligned
 typedef int  (*pixelcmp_ss_t)(const int16_t* fenc, intptr_t fencstride, const int16_t* fref, intptr_t frefstride);
 typedef sse_t (*pixel_sse_t)(const pixel* fenc, intptr_t fencstride, const pixel* fref, intptr_t frefstride); // fenc is aligned
@@ -300,6 +306,7 @@ struct EncoderPrimitives
         pixel_sse_t     sse_pp;        // Sum of Square Error (pixel, pixel) fenc alignment not assumed
         pixel_sse_ss_t  sse_ss;        // Sum of Square Error (short, short) fenc alignment not assumed
         pixelcmp_t      psy_cost_pp;   // difference in AC energy between two pixel blocks
+        psyCostCached_t psy_cost_cached; // same for 8x8 and up, keeps the energy of the source blocks
         pixel_ssd_s_t   ssd_s[NUM_ALIGNMENT_TYPES];         // Sum of Square Error (residual coeff to self)
         pixelcmp_t      sa8d;          // Sum of Transformed Differences (8x8 Hadamard), uses satd for 4x4 intra TU
         transpose_t     transpose;     // transpose pixel block; for use with intra all-angs
@@ -329,6 +336,7 @@ struct EncoderPrimitives
     scale2D_t             scale2D_64to32;
 
     ssim_4x4x2_core_t     ssim_4x4x2_core;
+    satdAvg_t             satd_avg_8x8;  // SATD of a block against the average of two others
     ssim_end4_t           ssim_end_4;
 
     sign_t                sign;

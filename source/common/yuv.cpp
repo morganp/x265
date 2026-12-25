@@ -37,6 +37,7 @@ Yuv::Yuv()
     m_buf[0] = NULL;
     m_buf[1] = NULL;
     m_buf[2] = NULL;
+    m_srcEnergy = NULL;
 }
 
 bool Yuv::create(uint32_t size, int csp)
@@ -82,9 +83,27 @@ fail:
     return false;
 }
 
+bool Yuv::createSrcEnergy()
+{
+    m_srcEnergy = (int32_t (*)[PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE])x265_malloc(3 * sizeof(*m_srcEnergy));
+    if (!m_srcEnergy)
+        return false;
+    resetSrcEnergy();
+    return true;
+}
+
+void Yuv::resetSrcEnergy()
+{
+    for (int plane = 0; plane < 3; plane++)
+        for (int i = 0; i < PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE; i++)
+            m_srcEnergy[plane][i] = PSY_ENERGY_UNKNOWN;
+}
+
 void Yuv::destroy()
 {
     X265_FREE(m_buf[0]);
+    X265_FREE(m_srcEnergy);
+    m_srcEnergy = NULL;
 }
 
 void Yuv::copyToPicYuv(PicYuv& dstPic, uint32_t cuAddr, uint32_t absPartIdx) const
@@ -102,6 +121,9 @@ void Yuv::copyToPicYuv(PicYuv& dstPic, uint32_t cuAddr, uint32_t absPartIdx) con
 
 void Yuv::copyFromPicYuv(const PicYuv& srcPic, uint32_t cuAddr, uint32_t absPartIdx)
 {
+    if (m_srcEnergy)
+        resetSrcEnergy();
+
     const pixel* srcY = srcPic.getLumaAddr(cuAddr, absPartIdx);
     primitives.cu[m_part].copy_pp(m_buf[0], m_size, srcY, srcPic.m_stride);
     if (m_csp != X265_CSP_I400)
@@ -116,6 +138,8 @@ void Yuv::copyFromPicYuv(const PicYuv& srcPic, uint32_t cuAddr, uint32_t absPart
 void Yuv::copyFromYuv(const Yuv& srcYuv)
 {
     X265_CHECK(m_size >= srcYuv.m_size, "invalid size\n");
+    if (m_srcEnergy)
+        resetSrcEnergy();
 
     primitives.cu[m_part].copy_pp(m_buf[0], m_size, srcYuv.m_buf[0], srcYuv.m_size);
     if (m_csp != X265_CSP_I400)
@@ -157,6 +181,22 @@ void Yuv::copyToPartYuv(Yuv& dstYuv, uint32_t absPartIdx) const
 
 void Yuv::copyPartToYuv(Yuv& dstYuv, uint32_t absPartIdx) const
 {
+    if (dstYuv.m_srcEnergy)
+    {
+        dstYuv.resetSrcEnergy();
+        for (int plane = 0; m_srcEnergy && plane < (m_csp != X265_CSP_I400 ? 3 : 1); plane++)
+        {
+            // Planes smaller than 8x8 have no entry.
+            const uint32_t hShift = 3 + (plane ? m_hChromaShift : 0), vShift = 3 + (plane ? m_vChromaShift : 0);
+            const uint32_t width = dstYuv.m_size >> hShift, height = dstYuv.m_size >> vShift;
+            const int32_t* src = m_srcEnergy[plane] + (g_zscanToPelY[absPartIdx] >> vShift) * PSY_ENERGY_STRIDE +
+                                 (g_zscanToPelX[absPartIdx] >> hShift);
+            for (uint32_t y = 0; y < height; y++)
+                memcpy(dstYuv.m_srcEnergy[plane] + y * PSY_ENERGY_STRIDE, src + y * PSY_ENERGY_STRIDE,
+                       width * sizeof(int32_t));
+        }
+    }
+
     pixel* srcY = m_buf[0] + getAddrOffset(absPartIdx, m_size);
     pixel* dstY = dstYuv.m_buf[0];
     primitives.cu[dstYuv.m_part].copy_pp(dstY, dstYuv.m_size, srcY, m_size);

@@ -1270,6 +1270,33 @@ bool PixelHarness::check_saoCuOrgE3_t(saoCuOrgE3_t ref, saoCuOrgE3_t opt)
     return true;
 }
 
+// Input as in real encodes: differences that fit in 8 bits, and pixels from a limited range.
+enum { SAO_INPUT_SIZE = (MAX_CU_SIZE + 8) * MAX_CU_SIZE };
+static void smallSaoInput(int16_t* diff, pixel* rec)
+{
+    const int range = 1 + rand() % (PIXEL_MAX + 1);
+    const int base = rand() % (PIXEL_MAX + 2 - range);
+    const int maxDiff = 1 + rand() % 128;
+
+    for (int i = 0; i < SAO_INPUT_SIZE; i++)
+    {
+        diff[i] = (int16_t)(rand() % (2 * maxDiff) - maxDiff);
+        rec[i] = (pixel)(base + rand() % range);
+    }
+}
+
+// The sign buffer past the block may never have been written, so its content must not matter.
+static void garbageSigns(int8_t* sign, int endX)
+{
+#if X265_ARCH_ARM64
+    for (int x = endX; x <= MAX_CU_SIZE; x++)
+        sign[x] = (int8_t)rand();
+#else
+    (void)sign;
+    (void)endX;
+#endif
+}
+
 bool PixelHarness::check_saoCuStatsBO_t(saoCuStatsBO_t ref, saoCuStatsBO_t opt)
 {
     enum { NUM_EDGETYPE = 33 }; // classIdx = 1 + (rec[x] >> 3);
@@ -1280,6 +1307,9 @@ bool PixelHarness::check_saoCuStatsBO_t(saoCuStatsBO_t ref, saoCuStatsBO_t opt)
     int32_t count_vec[NUM_EDGETYPE];
 
     int j = 0;
+    ALIGN_VAR_32(int16_t, smallDiff[SAO_INPUT_SIZE]);
+    ALIGN_VAR_32(pixel, smallRec[SAO_INPUT_SIZE]);
+
     for (int i = 0; i < ITERS; i++)
     {
         // initialize input data to random, the dynamic range wrong but good to verify our asm code
@@ -1293,8 +1323,17 @@ bool PixelHarness::check_saoCuStatsBO_t(saoCuStatsBO_t ref, saoCuStatsBO_t opt)
         int endX = MAX_CU_SIZE - (rand() % 5);
         int endY = MAX_CU_SIZE - (rand() % 4) - 1;
 
-        ref(sbuf2 + j + 1, pbuf3 + 1, stride, endX, endY, stats_ref, count_ref);
-        checked(opt, sbuf2 + j + 1, pbuf3 + 1, stride, endX, endY, stats_vec, count_vec);
+        const int16_t *diff = sbuf2 + j + 1;
+        const pixel *rec = pbuf3 + 1;
+        if (i & 1)
+        {
+            smallSaoInput(smallDiff, smallRec);
+            diff = smallDiff + 1;
+            rec = smallRec + 1;
+        }
+
+        ref(diff, rec, stride, endX, endY, stats_ref, count_ref);
+        checked(opt, diff, rec, stride, endX, endY, stats_vec, count_vec);
 
         if (memcmp(stats_ref, stats_vec, sizeof(stats_ref)) || memcmp(count_ref, count_vec, sizeof(count_ref)))
             return false;
@@ -1316,6 +1355,9 @@ bool PixelHarness::check_saoCuStatsE0_t(saoCuStatsE0_t ref, saoCuStatsE0_t opt)
     int32_t count_vec[NUM_EDGETYPE];
 
     int j = 0;
+    ALIGN_VAR_32(int16_t, smallDiff[SAO_INPUT_SIZE]);
+    ALIGN_VAR_32(pixel, smallRec[SAO_INPUT_SIZE]);
+
     for (int i = 0; i < ITERS; i++)
     {
         // initialize input data to random, the dynamic range wrong but good to verify our asm code
@@ -1329,8 +1371,17 @@ bool PixelHarness::check_saoCuStatsE0_t(saoCuStatsE0_t ref, saoCuStatsE0_t opt)
         int endX = MAX_CU_SIZE - (rand() % 5) - 1;
         int endY = MAX_CU_SIZE - (rand() % 4) - 1;
 
-        ref(sbuf2 + j + 1, pbuf3 + j + 1, stride, endX, endY, stats_ref, count_ref);
-        checked(opt, sbuf2 + j + 1, pbuf3 + j + 1, stride, endX, endY, stats_vec, count_vec);
+        const int16_t *diff = sbuf2 + j + 1;
+        const pixel *rec = pbuf3 + j + 1;
+        if (i & 1)
+        {
+            smallSaoInput(smallDiff, smallRec);
+            diff = smallDiff + 1;
+            rec = smallRec + 1;
+        }
+
+        ref(diff, rec, stride, endX, endY, stats_ref, count_ref);
+        checked(opt, diff, rec, stride, endX, endY, stats_vec, count_vec);
 
         if (memcmp(stats_ref, stats_vec, sizeof(stats_ref)) || memcmp(count_ref, count_vec, sizeof(count_ref)))
             return false;
@@ -1354,6 +1405,9 @@ bool PixelHarness::check_saoCuStatsE1_t(saoCuStatsE1_t ref, saoCuStatsE1_t opt)
     int8_t _upBuff1_ref[MAX_CU_SIZE + 2], *upBuff1_ref = _upBuff1_ref + 1;
     int8_t _upBuff1_vec[MAX_CU_SIZE + 2], *upBuff1_vec = _upBuff1_vec + 1;
 
+    ALIGN_VAR_32(int16_t, smallDiff[SAO_INPUT_SIZE]);
+    ALIGN_VAR_32(pixel, smallRec[SAO_INPUT_SIZE]);
+
     for (int i = 0; i < ITERS; i++)
     {
         // initialize input data to random, the dynamic range wrong but good to verify our asm code
@@ -1370,9 +1424,19 @@ bool PixelHarness::check_saoCuStatsE1_t(saoCuStatsE1_t ref, saoCuStatsE1_t opt)
         intptr_t stride = 16 * (rand() % 4 + 1);
         int endX = MAX_CU_SIZE - (rand() % 5);
         int endY = MAX_CU_SIZE - (rand() % 4) - 1;
+        garbageSigns(upBuff1_vec, endX);
 
-        ref(sbuf2 + 1, pbuf3 + 1, stride, upBuff1_ref, endX, endY, stats_ref, count_ref);
-        checked(opt, sbuf2 + 1, pbuf3 + 1, stride, upBuff1_vec, endX, endY, stats_vec, count_vec);
+        const int16_t *diff = sbuf2 + 1;
+        const pixel *rec = pbuf3 + 1;
+        if (i & 1)
+        {
+            smallSaoInput(smallDiff, smallRec);
+            diff = smallDiff + 1;
+            rec = smallRec + 1;
+        }
+
+        ref(diff, rec, stride, upBuff1_ref, endX, endY, stats_ref, count_ref);
+        checked(opt, diff, rec, stride, upBuff1_vec, endX, endY, stats_vec, count_vec);
 
         if (   memcmp(stats_ref, stats_vec, sizeof(stats_ref))
             || memcmp(count_ref, count_vec, sizeof(count_ref)))
@@ -1400,6 +1464,9 @@ bool PixelHarness::check_saoCuStatsE2_t(saoCuStatsE2_t ref, saoCuStatsE2_t opt)
 
 
     // NOTE: verify more times since our asm is NOT exact match to C, the output of upBuff* will be DIFFERENT
+    ALIGN_VAR_32(int16_t, smallDiff[SAO_INPUT_SIZE]);
+    ALIGN_VAR_32(pixel, smallRec[SAO_INPUT_SIZE]);
+
     for (int i = 0; i < ITERS * 10; i++)
     {
         // initialize input data to random, the dynamic range wrong but good to verify our asm code
@@ -1419,9 +1486,19 @@ bool PixelHarness::check_saoCuStatsE2_t(saoCuStatsE2_t ref, saoCuStatsE2_t opt)
         intptr_t stride = 16 * (rand() % 4 + 1);
         int endX = MAX_CU_SIZE - (rand() % 5) - 1;
         int endY = MAX_CU_SIZE - (rand() % 4) - 1;
+        garbageSigns(upBuff1_vec, endX);
 
-        ref(sbuf2 + 1, pbuf3 + 1, stride, upBuff1_ref, upBufft_ref, endX, endY, stats_ref, count_ref);
-        checked(opt, sbuf2 + 1, pbuf3 + 1, stride, upBuff1_vec, upBufft_vec, endX, endY, stats_vec, count_vec);
+        const int16_t *diff = sbuf2 + 1;
+        const pixel *rec = pbuf3 + 1;
+        if (i & 1)
+        {
+            smallSaoInput(smallDiff, smallRec);
+            diff = smallDiff + 1;
+            rec = smallRec + 1;
+        }
+
+        ref(diff, rec, stride, upBuff1_ref, upBufft_ref, endX, endY, stats_ref, count_ref);
+        checked(opt, diff, rec, stride, upBuff1_vec, upBufft_vec, endX, endY, stats_vec, count_vec);
 
         if (   memcmp(stats_ref, stats_vec, sizeof(stats_ref))
             || memcmp(count_ref, count_vec, sizeof(count_ref)))
@@ -1446,6 +1523,9 @@ bool PixelHarness::check_saoCuStatsE3_t(saoCuStatsE3_t ref, saoCuStatsE3_t opt)
     int8_t _upBuff1_vec[MAX_CU_SIZE + 2], *upBuff1_vec = _upBuff1_vec + 1;
 
     // (const pixel *fenc, const pixel *rec, intptr_t stride, int8_t *upBuff1, int endX, int endY, int32_t *stats, int32_t *count)
+    ALIGN_VAR_32(int16_t, smallDiff[SAO_INPUT_SIZE]);
+    ALIGN_VAR_32(pixel, smallRec[SAO_INPUT_SIZE]);
+
     for (int i = 0; i < ITERS; i++)
     {
         // initialize input data to random, the dynamic range wrong but good to verify our asm code
@@ -1464,9 +1544,19 @@ bool PixelHarness::check_saoCuStatsE3_t(saoCuStatsE3_t ref, saoCuStatsE3_t opt)
         intptr_t stride = 16 * (rand() % 4 + 1);
         int endX = MAX_CU_SIZE - (rand() % 5) - 1;
         int endY = MAX_CU_SIZE - (rand() % 4) - 1;
+        garbageSigns(upBuff1_vec, endX);
 
-        ref(sbuf2, pbuf3, stride, upBuff1_ref, endX, endY, stats_ref, count_ref);
-        checked(opt, sbuf2, pbuf3, stride, upBuff1_vec, endX, endY, stats_vec, count_vec);
+        const int16_t *diff = sbuf2;
+        const pixel *rec = pbuf3;
+        if (i & 1)
+        {
+            smallSaoInput(smallDiff, smallRec);
+            diff = smallDiff + 1;
+            rec = smallRec + 1;
+        }
+
+        ref(diff, rec, stride, upBuff1_ref, endX, endY, stats_ref, count_ref);
+        checked(opt, diff, rec, stride, upBuff1_vec, endX, endY, stats_vec, count_vec);
 
         if (   memcmp(stats_ref, stats_vec, sizeof(stats_ref))
             || memcmp(count_ref, count_vec, sizeof(count_ref)))
@@ -1720,6 +1810,61 @@ bool PixelHarness::check_psyCost_pp(pixelcmp_t ref, pixelcmp_t opt)
 
         if (optres != refres)
             return false;
+
+        reportfail();
+        j += INCR;
+    }
+
+    return true;
+}
+
+bool PixelHarness::check_satd_avg_8x8(satdAvg_t ref, satdAvg_t opt)
+{
+    int j = 0;
+    for (int i = 0; i < ITERS; i++)
+    {
+        const pixel* fenc = pixel_test_buff[rand() % TEST_CASES];
+        const pixel* src0 = pixel_test_buff[rand() % TEST_CASES] + j;
+        const pixel* src1 = pixel_test_buff[rand() % TEST_CASES] + j + rand() % 16;
+        intptr_t stride0 = 8 + rand() % (STRIDE - 7);
+        intptr_t stride1 = 8 + rand() % (STRIDE - 7);
+
+        int refres = ref(fenc, FENC_STRIDE, src0, stride0, src1, stride1);
+        int optres = (int)checked(opt, fenc, (intptr_t)FENC_STRIDE, src0, stride0, src1, stride1);
+        if (refres != optres)
+            return false;
+
+        reportfail();
+        j += INCR;
+    }
+
+    return true;
+}
+
+bool PixelHarness::check_psyCost_cached(psyCostCached_t ref, psyCostCached_t opt)
+{
+    int32_t ref_energy[PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE];
+    int32_t opt_energy[PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE];
+    intptr_t stride = STRIDE;
+    int j = 0;
+
+    for (int i = 0; i < ITERS; i++)
+    {
+        int index1 = rand() % TEST_CASES;
+        int index2 = rand() % TEST_CASES;
+
+        for (int k = 0; k < PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE; k++)
+            ref_energy[k] = opt_energy[k] = (rand() & 1) ? PSY_ENERGY_UNKNOWN : rand() % (64 * PIXEL_MAX);
+
+        // The second call uses the energies stored by the first one.
+        for (int k = 0; k < 2; k++)
+        {
+            int refres = ref(ref_energy, pixel_test_buff[index1], stride, pixel_test_buff[index2] + j, stride);
+            int optres = (int)checked(opt, opt_energy, pixel_test_buff[index1], stride, pixel_test_buff[index2] + j, stride);
+
+            if (optres != refres || memcmp(ref_energy, opt_energy, sizeof(ref_energy)))
+                return false;
+        }
 
         reportfail();
         j += INCR;
@@ -2118,6 +2263,8 @@ bool PixelHarness::check_costC1C2Flag(costC1C2Flag_t ref, costC1C2Flag_t opt)
             opt_sum = opt(absCoeff, (intptr_t)numNonZero, opt_baseCtx, (intptr_t)rand_offset);
             return false;
         }
+        if (memcmp(ref_baseCtx, opt_baseCtx, sizeof(ref_baseCtx)))
+            return false;
     }
     return true;
 }
@@ -2703,6 +2850,15 @@ bool PixelHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
             }
         }
 
+        if (i > BLOCK_4x4 && opt.cu[i].psy_cost_cached)
+        {
+            if (!check_psyCost_cached(ref.cu[i].psy_cost_cached, opt.cu[i].psy_cost_cached))
+            {
+                printf("\npsy_cost_cached[%dx%d] failed!\n", 4 << i, 4 << i);
+                return false;
+            }
+        }
+
         if (opt.cu[i].psy_cost_pp)
         {
             if (!check_psyCost_pp(ref.cu[i].psy_cost_pp, opt.cu[i].psy_cost_pp))
@@ -2877,6 +3033,15 @@ bool PixelHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
         if (!check_scale2D_pp(ref.scale2D_64to32, opt.scale2D_64to32))
         {
             printf("scale2D_64to32 failed!\n");
+            return false;
+        }
+    }
+
+    if (opt.satd_avg_8x8)
+    {
+        if (!check_satd_avg_8x8(ref.satd_avg_8x8, opt.satd_avg_8x8))
+        {
+            printf("satd_avg_8x8 failed!\n");
             return false;
         }
     }
@@ -3527,6 +3692,13 @@ void PixelHarness::measureSpeed(const EncoderPrimitives& ref, const EncoderPrimi
             REPORT_SPEEDUP(opt.cu[i].copy_cnt, ref.cu[i].copy_cnt, sbuf1, sbuf2, STRIDE);
         }
 
+        if (i > BLOCK_4x4 && opt.cu[i].psy_cost_cached)
+        {
+            int32_t energy[PSY_ENERGY_STRIDE * PSY_ENERGY_STRIDE] = { 0 };
+            HEADER("psy_cost_cached[%dx%d]", 4 << i, 4 << i);
+            REPORT_SPEEDUP(opt.cu[i].psy_cost_cached, ref.cu[i].psy_cost_cached, energy, pbuf1, STRIDE, pbuf2, STRIDE);
+        }
+
         if (opt.cu[i].psy_cost_pp)
         {
             HEADER("psy_cost_pp[%dx%d]", 4 << i, 4 << i);
@@ -3591,6 +3763,12 @@ void PixelHarness::measureSpeed(const EncoderPrimitives& ref, const EncoderPrimi
     {
         HEADER0("scale2D_64to32");
         REPORT_SPEEDUP(opt.scale2D_64to32, ref.scale2D_64to32, pbuf2, pbuf1, 64);
+    }
+
+    if (opt.satd_avg_8x8)
+    {
+        HEADER0("satd_avg_8x8");
+        REPORT_SPEEDUP(opt.satd_avg_8x8, ref.satd_avg_8x8, pbuf1, FENC_STRIDE, pbuf2, STRIDE, pbuf3, STRIDE);
     }
 
     if (opt.ssim_4x4x2_core)

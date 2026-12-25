@@ -408,7 +408,158 @@ void setupLoopFilterPrimitives_neon(EncoderPrimitives &p)
 }
 
 
-#else //HIGH_BIT_DEPTH
+#elif defined(HAVE_NEON)
+#include <arm_neon.h>
+
+namespace
+{
+
+// Sign of a - b.
+inline int8x8_t signDiff(uint16x8_t a, uint16x8_t b)
+{
+    return vmovn_s16(vreinterpretq_s16_u16(vsubq_u16(vcltq_u16(a, b), vcgtq_u16(a, b))));
+}
+
+// Adds an offset per pixel and clips.
+inline uint16x8_t addOffset(uint16x8_t in, int8x8_t offset)
+{
+    int16x8_t sum = vaddw_s8(vreinterpretq_s16_u16(in), offset);
+    sum = vminq_s16(vmaxq_s16(sum, vdupq_n_s16(0)), vdupq_n_s16(PIXEL_MAX));
+    return vreinterpretq_u16_s16(sum);
+}
+
+// Filters 8 pixels given the sign against the neighbour that comes before. Returns the other sign.
+inline int8x8_t filterEdge(pixel *rec, const pixel *next, int8x8_t signPrev, int8x8_t offsetEo)
+{
+    const uint16x8_t in = vld1q_u16(rec);
+    const int8x8_t signNext = signDiff(in, vld1q_u16(next));
+    const int8x8_t edgeType = vadd_s8(vadd_s8(signNext, signPrev), vdup_n_s8(2));
+    vst1q_u16(rec, addOffset(in, vtbl1_s8(offsetEo, edgeType)));
+    return signNext;
+}
+
+inline int filterEdge1(pixel *rec, const pixel *next, int signPrev, const int8_t *offsetEo)
+{
+    const int signNext = x265_signOf(*rec - *next);
+    *rec = x265_clip(*rec + offsetEo[signNext + signPrev + 2]);
+    return signNext;
+}
+
+void calSign_neon(int8_t *dst, const pixel *src1, const pixel *src2, const int endX)
+{
+    int x = 0;
+    for (; x + 8 <= endX; x += 8)
+        vst1_s8(dst + x, signDiff(vld1q_u16(src1 + x), vld1q_u16(src2 + x)));
+
+    for (; x < endX; x++)
+        dst[x] = x265_signOf(src1[x] - src2[x]);
+}
+
+void processSaoCUE0_neon(pixel *rec, int8_t *offsetEo, int width, int8_t *signLeft, intptr_t stride)
+{
+    const int8x8_t tbl = vld1_s8(offsetEo);
+
+    for (int y = 0; y < 2; y++, rec += stride)
+    {
+        // The left sign of a pixel is the negated right sign of the previous one.
+        int8x8_t negRight = vdup_n_s8(signLeft[y]);
+        int x = 0;
+        for (; x + 8 <= width; x += 8)
+        {
+            const uint16x8_t in = vld1q_u16(rec + x);
+            const int8x8_t signRight = signDiff(in, vld1q_u16(rec + x + 1));
+            const int8x8_t cur = vneg_s8(signRight);
+            const int8x8_t edgeType = vadd_s8(vadd_s8(signRight, vext_s8(negRight, cur, 7)), vdup_n_s8(2));
+            vst1q_u16(rec + x, addOffset(in, vtbl1_s8(tbl, edgeType)));
+            negRight = cur;
+        }
+
+        int left = vget_lane_s8(negRight, 7);
+        for (; x < width; x++)
+            left = -filterEdge1(rec + x, rec + x + 1, left, offsetEo);
+    }
+}
+
+void processSaoCUE1_neon(pixel *rec, int8_t *upBuff1, int8_t *offsetEo, intptr_t stride, int width)
+{
+    const int8x8_t tbl = vld1_s8(offsetEo);
+    int x = 0;
+    for (; x + 8 <= width; x += 8)
+        vst1_s8(upBuff1 + x, vneg_s8(filterEdge(rec + x, rec + x + stride, vld1_s8(upBuff1 + x), tbl)));
+
+    for (; x < width; x++)
+        upBuff1[x] = (int8_t)-filterEdge1(rec + x, rec + x + stride, upBuff1[x], offsetEo);
+}
+
+void processSaoCUE1_2Rows_neon(pixel *rec, int8_t *upBuff1, int8_t *offsetEo, intptr_t stride, int width)
+{
+    processSaoCUE1_neon(rec, upBuff1, offsetEo, stride, width);
+    processSaoCUE1_neon(rec + stride, upBuff1, offsetEo, stride, width);
+}
+
+void processSaoCUE2_neon(pixel *rec, int8_t *bufft, int8_t *buff1, int8_t *offsetEo, int width, intptr_t stride)
+{
+    const int8x8_t tbl = vld1_s8(offsetEo);
+    int x = 0;
+
+    // The vector loop needs separate buffers.
+    if (abs((int)(buff1 - bufft)) >= 16)
+        for (; x + 8 <= width; x += 8)
+            vst1_s8(bufft + x + 1, vneg_s8(filterEdge(rec + x, rec + x + stride + 1, vld1_s8(buff1 + x), tbl)));
+
+    for (; x < width; x++)
+        bufft[x + 1] = (int8_t)-filterEdge1(rec + x, rec + x + stride + 1, buff1[x], offsetEo);
+}
+
+void processSaoCUE3_neon(pixel *rec, int8_t *upBuff1, int8_t *offsetEo, intptr_t stride, int startX, int endX)
+{
+    const int8x8_t tbl = vld1_s8(offsetEo);
+    int x = startX + 1;
+    for (; x + 8 <= endX; x += 8)
+        vst1_s8(upBuff1 + x - 1, vneg_s8(filterEdge(rec + x, rec + x + stride, vld1_s8(upBuff1 + x), tbl)));
+
+    for (; x < endX; x++)
+        upBuff1[x - 1] = (int8_t)-filterEdge1(rec + x, rec + x + stride, upBuff1[x], offsetEo);
+}
+
+void processSaoCUB0_neon(pixel *rec, const int8_t *offset, int ctuWidth, int ctuHeight, intptr_t stride)
+{
+    const int boShift = X265_DEPTH - 5;
+    int8x16x2_t table;
+    table.val[0] = vld1q_s8(offset);
+    table.val[1] = vld1q_s8(offset + 16);
+
+    for (int y = 0; y < ctuHeight; y++, rec += stride)
+    {
+        int x = 0;
+        for (; x + 8 <= ctuWidth; x += 8)
+        {
+            const uint16x8_t in = vld1q_u16(rec + x);
+            vst1q_u16(rec + x, addOffset(in, vqtbl2_s8(table, vshrn_n_u16(in, boShift))));
+        }
+        for (; x < ctuWidth; x++)
+            rec[x] = x265_clip(rec[x] + offset[rec[x] >> boShift]);
+    }
+}
+
+}
+
+namespace X265_NS
+{
+void setupLoopFilterPrimitives_neon(EncoderPrimitives &p)
+{
+    p.saoCuOrgE0 = processSaoCUE0_neon;
+    p.saoCuOrgE1 = processSaoCUE1_neon;
+    p.saoCuOrgE1_2Rows = processSaoCUE1_2Rows_neon;
+    p.saoCuOrgE2[0] = processSaoCUE2_neon;
+    p.saoCuOrgE2[1] = processSaoCUE2_neon;
+    p.saoCuOrgE3[0] = processSaoCUE3_neon;
+    p.saoCuOrgE3[1] = processSaoCUE3_neon;
+    p.saoCuOrgB0 = processSaoCUB0_neon;
+    p.sign = calSign_neon;
+}
+
+#else
 
 
 namespace X265_NS

@@ -1,4 +1,5 @@
 #include "dct-prim.h"
+#include "contexts.h"
 
 
 #if HAVE_NEON
@@ -66,63 +67,304 @@ static inline void transpose_4x8_s16(int16x4_t s0, int16x4_t s1, int16x4_t s2, i
     d3 = vzip2q_s16(s0246.val[1], s1357.val[1]);
 }
 
-static int scanPosLast_opt(const uint16_t *scan, const coeff_t *coeff, uint16_t *coeffSign, uint16_t *coeffFlag,
-                           uint8_t *coeffNum, int numSig, const uint16_t * /*scanCG4x4*/, const int /*trSize*/)
+// Handles one 4x4 coefficient group per iteration. The sign bits have to be packed so that bit n belongs
+// to the nth non-zero coefficient. A running count of the non-zero coefficients gives n for every lane.
+static int scanPosLast_neon(const uint16_t *scan, const coeff_t *coeff, uint16_t *coeffSign, uint16_t *coeffFlag,
+                            uint8_t *coeffNum, int numSig, const uint16_t *scanCG4x4, const int trSize)
 {
+    static const uint8_t bitMask[16] = { 128, 64, 32, 16, 8, 4, 2, 1, 128, 64, 32, 16, 8, 4, 2, 1 };
+    const uint8x16_t flagBits = vld1q_u8(bitMask);
+    const uint8x16_t order = vcombine_u8(vmovn_u16(vld1q_u16(scanCG4x4)), vmovn_u16(vld1q_u16(scanCG4x4 + 8)));
+    const uint8x16_t one = vdupq_n_u8(1);
 
-    // This is an optimized function for scanPosLast, which removes the rmw dependency, once integrated into mainline x265, should replace reference implementation
-    // For clarity, left the original reference code in comments
-    int scanPosLast = 0;
-
-    uint16_t cSign = 0;
-    uint16_t cFlag = 0;
-    uint8_t cNum = 0;
-
-    uint32_t prevcgIdx = 0;
+    int cg = 0;
+    uint32_t flag;
     do
     {
-        const uint32_t cgIdx = (uint32_t)scanPosLast >> MLS_CG_SIZE;
+        const coeff_t *src = coeff + scan[cg << MLS_CG_SIZE];
+        int16x8_t row01 = vcombine_s16(vld1_s16(src), vld1_s16(src + trSize));
+        int16x8_t row23 = vcombine_s16(vld1_s16(src + 2 * trSize), vld1_s16(src + 3 * trSize));
 
-        const uint32_t posLast = scan[scanPosLast];
+        // Saturation keeps the sign and never turns a non-zero coefficient into zero.
+        int8x16_t c = vqmovn_high_s16(vqmovn_s16(row01), row23);
+        c = vqtbl1q_s8(c, order);
 
-        const int curCoeff = coeff[posLast];
-        const uint32_t isNZCoeff = (curCoeff != 0);
-        /*
-        NOTE: the new algorithm is complicated, so I keep reference code here
-        uint32_t posy   = posLast >> log2TrSize;
-        uint32_t posx   = posLast - (posy << log2TrSize);
-        uint32_t blkIdx0 = ((posy >> MLS_CG_LOG2_SIZE) << codingParameters.log2TrSizeCG) + (posx >> MLS_CG_LOG2_SIZE);
-        const uint32_t blkIdx = ((posLast >> (2 * MLS_CG_LOG2_SIZE)) & ~maskPosXY) + ((posLast >> MLS_CG_LOG2_SIZE) & maskPosXY);
-        sigCoeffGroupFlag64 |= ((uint64_t)isNZCoeff << blkIdx);
-        */
+        uint8x16_t nonZero = vtstq_s8(c, c);
+        uint8x16_t negative = vcltzq_s8(c);
 
-        // get L1 sig map
-        numSig -= isNZCoeff;
+        // First coefficient of the group in bit 15.
+        uint8x16_t f = vandq_u8(nonZero, flagBits);
+        f = vpaddq_u8(f, f);
+        f = vpaddq_u8(f, f);
+        f = vpaddq_u8(f, f);
+        flag = __builtin_bswap16(vgetq_lane_u16(vreinterpretq_u16_u8(f), 0));
 
-        if (scanPosLast % (1 << MLS_CG_SIZE) == 0)
-        {
-            coeffSign[prevcgIdx] = cSign;
-            coeffFlag[prevcgIdx] = cFlag;
-            coeffNum[prevcgIdx] = cNum;
-            cSign = 0;
-            cFlag = 0;
-            cNum = 0;
-        }
-        // TODO: optimize by instruction BTS
-        cSign += (uint16_t)(((curCoeff < 0) ? 1 : 0) << cNum);
-        cFlag = (cFlag << 1) + (uint16_t)isNZCoeff;
-        cNum += (uint8_t)isNZCoeff;
-        prevcgIdx = cgIdx;
-        scanPosLast++;
+        // Multiplying by 0x0101... gives the running count within each half.
+        const uint64_t ones = 0x0101010101010101ULL;
+        uint64x2_t nz = vreinterpretq_u64_u8(vandq_u8(nonZero, one));
+        uint64_t countLo = vgetq_lane_u64(nz, 0) * ones;
+        uint64_t countHi = vgetq_lane_u64(nz, 1) * ones + (countLo >> 56) * ones;
+        const int num = (int)(countHi >> 56);
+
+        // Bit position of each lane, then a one-hot value split over a low and a high byte. A shift that
+        // leaves the byte gives zero.
+        int8x16_t pos = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(countLo), vcreate_u64(countHi)));
+        pos = vsubq_s8(pos, vdupq_n_s8(1));
+        uint8x16_t signLo = vandq_u8(vshlq_u8(one, pos), negative);
+        uint8x16_t signHi = vandq_u8(vshlq_u8(one, vsubq_s8(pos, vdupq_n_s8(8))), negative);
+        uint8x16_t sign = vpaddq_u8(signLo, signHi);
+        sign = vpaddq_u8(sign, sign);
+        sign = vpaddq_u8(sign, sign);
+        sign = vpaddq_u8(sign, sign);
+
+        coeffSign[cg] = vgetq_lane_u16(vreinterpretq_u16_u8(sign), 0);
+        coeffFlag[cg] = (uint16_t)flag;
+        coeffNum[cg] = (uint8_t)num;
+        numSig -= num;
+        cg++;
     }
     while (numSig > 0);
 
-    coeffSign[prevcgIdx] = cSign;
-    coeffFlag[prevcgIdx] = cFlag;
-    coeffNum[prevcgIdx] = cNum;
-    return scanPosLast - 1;
+    // The flags of the last group end at the last non-zero coefficient.
+    const int trailing = __builtin_ctz(flag);
+    coeffFlag[cg - 1] = (uint16_t)(flag >> trailing);
+    return (cg << MLS_CG_SIZE) - 1 - trailing;
 }
 
+// CABAC cost of up to 4 bins that use the same context. The first index is the context state. The second one
+// holds the bins, first bin in bit 0, below a 1 that marks their number. Entries hold the next state in bits
+// 24 to 30 and the cost below, so the costs of a coefficient group can be added without masking.
+static uint32_t g_binRunCost[128][32];
+
+// The tables below describe a 4x4 coefficient group in coding order, that is from scan position 15 to 0.
+
+// Raster position of each coded coefficient, as byte indices of 16-bit elements. Past the end the index is out
+// of range, so that TBL gives zero.
+static uint8_t g_codedOrder[NUM_SCAN_TYPE][64];
+
+// For each 8 bit mask, the byte offsets of the selected 16-bit elements, and the number of them.
+static uint8_t g_compress[256][8];
+static uint8_t g_bitCount[256];
+
+// Raster positions sorted by significance context (0, 1 or 2) and then by coding order. Scan position 0 comes
+// last as its context can differ. Indexed by scan type and patternSigCtx.
+static uint8_t g_sigOrder[NUM_SCAN_TYPE][4][16];
+
+// Where the bins of each context are in that order, if coding starts at a given scan position.
+struct SigRuns
+{
+    uint8_t start[3];
+    uint8_t len[3];
+};
+static SigRuns g_sigRuns[NUM_SCAN_TYPE][4][16];
+
+static void initCoeffCostTables()
+{
+    for (int state = 0; state < 128; state++)
+    {
+        for (int code = 1; code < 32; code++)
+        {
+            uint32_t cost = 0;
+            int s = state, bins = code;
+            // State 126 and 127 are for the terminate bin only.
+            for (; bins > 1 && state < 126; bins >>= 1)
+            {
+                cost += sbacGetEntropyBits(s, bins & 1);
+                s = sbacNext(s, bins & 1);
+            }
+            g_binRunCost[state][code] = ((uint32_t)s << 24) + cost;
+        }
+    }
+
+    for (int mask = 0; mask < 256; mask++)
+    {
+        int n = 0;
+        memset(g_compress[mask], 0xFE, sizeof(g_compress[mask]));
+        for (int i = 0; i < 8; i++)
+            if (mask & (1 << i))
+                g_compress[mask][n++] = (uint8_t)(2 * i);
+        g_bitCount[mask] = (uint8_t)n;
+    }
+
+    for (int type = 0; type < NUM_SCAN_TYPE; type++)
+    {
+        const uint16_t *scan = g_scan4x4[type];
+
+        memset(g_codedOrder[type], 0xFF, sizeof(g_codedOrder[type]));
+        for (int i = 0; i < SCAN_SET_SIZE; i++)
+        {
+            g_codedOrder[type][2 * i] = (uint8_t)(2 * scan[15 - i]);
+            g_codedOrder[type][2 * i + 1] = (uint8_t)(2 * scan[15 - i] + 1);
+        }
+
+        for (int pattern = 0; pattern < 4; pattern++)
+        {
+            int n = 0;
+            for (int ctx = 0; ctx < 3; ctx++)
+            {
+                const int first = n;
+                for (int pos = 15; pos > 0; pos--)
+                {
+                    const int x = scan[pos] & 3, y = scan[pos] >> 2;
+                    const int posCtx = pattern == 0 ? (x + y >= 3 ? 0 : x + y > 0 ? 1 : 2) :
+                                       pattern == 1 ? (y == 0 ? 2 : y == 1 ? 1 : 0) :
+                                       pattern == 2 ? (x == 0 ? 2 : x == 1 ? 1 : 0) : 2;
+                    if (posCtx == ctx)
+                        g_sigOrder[type][pattern][n++] = (uint8_t)scan[pos];
+                }
+                for (int last = 0; last < SCAN_SET_SIZE; last++)
+                {
+                    int start = first;
+                    while (start < n)
+                    {
+                        int pos = 0;
+                        while (scan[pos] != g_sigOrder[type][pattern][start])
+                            pos++;
+                        if (pos <= last)
+                            break;
+                        start++;
+                    }
+                    g_sigRuns[type][pattern][last].start[ctx] = (uint8_t)start;
+                    g_sigRuns[type][pattern][last].len[ctx] = (uint8_t)(n - start);
+                }
+            }
+            g_sigOrder[type][pattern][n] = (uint8_t)scan[0];
+        }
+    }
+}
+
+// Adds the cost of n bins in the low bits of bins and updates the context.
+static inline uint32_t binRunCost(uint8_t &ctx, uint32_t bins, int n)
+{
+    uint32_t entry = g_binRunCost[ctx][n >= 4 ? 16 | (bins & 15) : (1 << n) | (bins & ((1 << n) - 1))];
+    uint32_t sum = entry;
+    while (n > 4)
+    {
+        bins >>= 4;
+        n -= 4;
+        entry = g_binRunCost[entry >> 24][n >= 4 ? 16 | (bins & 15) : (1 << n) | (bins & ((1 << n) - 1))];
+        sum += entry;
+    }
+    ctx = (uint8_t)(entry >> 24);
+    return sum;
+}
+
+static inline uint8x16_t compressIndices(uint32_t mask)
+{
+    const uint8x8_t even = vld1_u8(g_compress[mask]);
+    return vcombine_u8(vzip1_u8(even, vadd_u8(even, vdup_n_u8(1))), vzip2_u8(even, vadd_u8(even, vdup_n_u8(1))));
+}
+
+static uint32_t costCoeffNxN_neon(const uint16_t *scan, const coeff_t *coeff, intptr_t trSize, uint16_t *absCoeff,
+                                  const uint8_t *tabSigCtx, uint32_t scanFlagMask, uint8_t *baseCtx, int offset,
+                                  int scanPosSigOff, int subPosBase)
+{
+    const int scanType = (int)(scan - g_scan4x4[0]) / SCAN_SET_SIZE;
+    // The coefficients of the last group come after its last non-zero one, which is already coded.
+    const bool isLastGroup = scanPosSigOff < SCAN_SET_SIZE - 1;
+    uint32_t sum = 0;
+
+    uint8x16x2_t absRows;
+    absRows.val[0] = vreinterpretq_u8_s16(vabsq_s16(vcombine_s16(vld1_s16(coeff), vld1_s16(coeff + trSize))));
+    absRows.val[1] = vreinterpretq_u8_s16(vabsq_s16(vcombine_s16(vld1_s16(coeff + 2 * trSize),
+                                                                 vld1_s16(coeff + 3 * trSize))));
+
+    // Pack the non-zero absolute values in coding order.
+    const uint8_t *order = g_codedOrder[scanType] + 2 * (15 - scanPosSigOff);
+    const uint8x16_t coded0 = vqtbl2q_u8(absRows, vld1q_u8(order));
+    const uint8x16_t coded1 = vqtbl2q_u8(absRows, vld1q_u8(order + 16));
+    const uint32_t mask0 = scanFlagMask & 0xFF;
+    const uint32_t mask1 = (scanFlagMask >> 8) & 0xFF;
+    vst1q_u16(absCoeff, vreinterpretq_u16_u8(vqtbl1q_u8(coded0, compressIndices(mask0))));
+    vst1q_u16(absCoeff + g_bitCount[mask0], vreinterpretq_u16_u8(vqtbl1q_u8(coded1, compressIndices(mask1))));
+
+    uint8_t *ctx = baseCtx + offset;
+
+    // The contexts of 4x4 blocks are nearly all different, and short groups do not pay for the setup.
+    if (!tabSigCtx[0] || scanPosSigOff < 4)
+    {
+        const uint32_t otherFlags = scanFlagMask & ((1 << scanPosSigOff) - 1);
+        for (int pos = scanPosSigOff; pos > 0; pos--)
+        {
+            uint8_t &state = ctx[tabSigCtx[scan[pos]]];
+            const uint32_t entry = g_binRunCost[state][2 | (scanFlagMask & 1)];
+            state = (uint8_t)(entry >> 24);
+            sum += entry;
+            scanFlagMask >>= 1;
+        }
+        if (subPosBase == 0 || isLastGroup || otherFlags)
+        {
+            uint8_t &state = subPosBase == 0 ? baseCtx[0] : ctx[tabSigCtx[0]];
+            const uint32_t entry = g_binRunCost[state][2 | (scanFlagMask & 1)];
+            state = (uint8_t)(entry >> 24);
+            sum += entry;
+        }
+        return sum & 0xFFFFFF;
+    }
+
+    // Collect the significance bins of each context.
+    static const uint8_t bitMask[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const int pattern = ((tabSigCtx[3] & 2) >> 1) | (tabSigCtx[12] & 2);
+    uint8x16_t abs8 = vcombine_u8(vqmovn_u16(vreinterpretq_u16_u8(absRows.val[0])),
+                                  vqmovn_u16(vreinterpretq_u16_u8(absRows.val[1])));
+    abs8 = vqtbl1q_u8(abs8, vld1q_u8(g_sigOrder[scanType][pattern]));
+    uint8x16_t bits = vandq_u8(vtstq_u8(abs8, abs8), vld1q_u8(bitMask));
+    bits = vpaddq_u8(bits, bits);
+    bits = vpaddq_u8(bits, bits);
+    bits = vpaddq_u8(bits, bits);
+    const uint32_t bins = vgetq_lane_u16(vreinterpretq_u16_u8(bits), 0);
+
+    const SigRuns &runs = g_sigRuns[scanType][pattern][scanPosSigOff];
+    if (pattern != 3)
+    {
+        sum += binRunCost(ctx[0], bins >> runs.start[0], runs.len[0]);
+        sum += binRunCost(ctx[1], bins >> runs.start[1], runs.len[1]);
+    }
+    sum += binRunCost(ctx[2], bins >> runs.start[2], runs.len[2]);
+
+    // The flag of scan position 0 is implied if it is the only non-zero coefficient of the group.
+    const uint32_t sig = bins >> 15;
+    if (subPosBase == 0 || isLastGroup || scanFlagMask != sig << scanPosSigOff)
+    {
+        uint8_t &state = subPosBase == 0 ? baseCtx[0] : ctx[2];
+        const uint32_t entry = g_binRunCost[state][2 | sig];
+        state = (uint8_t)(entry >> 24);
+        sum += entry;
+    }
+
+    return sum & 0xFFFFFF;
+}
+
+static uint32_t costC1C2Flag_neon(uint16_t *absCoeff, intptr_t numC1Flag, uint8_t *baseCtxMod, intptr_t ctxOffset)
+{
+    static const uint16_t bitMask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint16x8_t greater1 = vcgtq_u16(vld1q_u16(absCoeff), vdupq_n_u16(1));
+    uint32_t bins = vaddvq_u16(vandq_u16(greater1, vld1q_u16(bitMask))) & ((1 << numC1Flag) - 1);
+    const int n = (int)numC1Flag;
+
+    // Context 1 codes the first flag, context 2 the second one and context 3 the following ones, up to and
+    // including the first flag that is set. Context 0 codes the rest.
+    if (!bins)
+    {
+        uint32_t sum = binRunCost(baseCtxMod[1], 0, 1);
+        if (n == 1)
+            return (sum & 0xFFFFFF) + (2 << 26) + (8U << 28);
+        sum += binRunCost(baseCtxMod[2], 0, 1);
+        sum += binRunCost(baseCtxMod[3], 0, n - 2);
+        return (sum & 0xFFFFFF) + (3 << 26) + (8U << 28);
+    }
+
+    const int first = __builtin_ctz(bins);
+    uint32_t sum = binRunCost(baseCtxMod[1], bins, 1);
+    if (first > 0)
+        sum += binRunCost(baseCtxMod[2], bins >> 1, 1);
+    if (first > 1)
+        sum += binRunCost(baseCtxMod[3], bins >> 2, first - 1);
+    sum += binRunCost(baseCtxMod[0], bins >> (first + 1), n - first - 1);
+    sum += binRunCost(baseCtxMod[ctxOffset], absCoeff[first] > 2, 1);
+
+    return (sum & 0xFFFFFF) + ((uint32_t)first << 28);
+}
 
 #if (MLS_CG_SIZE == 4)
 template<int log2TrSize>
@@ -2250,7 +2492,10 @@ void setupDCTPrimitives_neon(EncoderPrimitives &p)
     p.cu[BLOCK_32x32].psyRdoQuant_1p = nonPsyRdoQuant_neon<5>;
     p.cu[BLOCK_32x32].psyRdoQuant_2p = psyRdoQuant_neon<5>;
 
-    p.scanPosLast  = scanPosLast_opt;
+    initCoeffCostTables();
+    p.scanPosLast  = scanPosLast_neon;
+    p.costCoeffNxN = costCoeffNxN_neon;
+    p.costC1C2Flag = costC1C2Flag_neon;
     p.findPosFirstLast = findPosFirstLast_neon;
 }
 

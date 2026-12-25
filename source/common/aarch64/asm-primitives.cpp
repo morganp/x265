@@ -515,10 +515,6 @@ void setupNeonPrimitives(EncoderPrimitives &p)
     p.cu[BLOCK_16x16].normFact = PFX(normFact16_neon);
     p.cu[BLOCK_32x32].normFact = PFX(normFact32_neon);
     p.cu[BLOCK_64x64].normFact = PFX(normFact64_neon);
-
-    p.scanPosLast = PFX(scanPosLast_neon);
-
-    p.costCoeffNxN = PFX(costCoeffNxN_neon);
 #endif
 
     // quant
@@ -710,6 +706,7 @@ void setupIntrinsicPrimitives(EncoderPrimitives &p, int cpuMask)
     {
         setupFilterPrimitives_neon_dotprod(p);
         setupPixelPrimitives_neon_dotprod(p);
+        setupSaoPrimitives_neon_dotprod(p);
     }
 #endif
 #ifdef HAVE_NEON_I8MM

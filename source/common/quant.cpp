@@ -243,6 +243,54 @@ void Quant::setChromaQP(int qpin, TextType ttype, int chFmt)
     m_qpParam[ttype].setQpParam(qp + QP_BD_OFFSET);
 }
 
+#if defined(__aarch64__) && HAVE_NEON
+#include <arm_neon.h>
+
+// 15 minus the scan index of each position of a 4x4 coefficient group, for each scan type (see g_scan4x4).
+static const int32_t signHideRank[NUM_SCAN_TYPE][16] =
+{
+    { 15, 13, 10,  6, 14, 11,  7,  3, 12,  8,  4,  1,  9,  5,  2,  0 },
+    { 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0 },
+    { 15, 11,  7,  3, 14, 10,  6,  2, 13,  9,  5,  1, 12,  8,  4,  0 }
+};
+
+// Finds the cheapest coefficient to change by one in a 4x4 group. The key holds the cost above the rank, so
+// that equal costs resolve to the highest scan index, as in the scalar loop. Returns the scan index.
+static inline int findSignHidePos_neon(const int16_t* coeff, const int32_t* deltaU, const int16_t* resi, uint32_t trSize,
+                                       const int32_t* rank, int firstNZ, int last, uint32_t signbit)
+{
+    const int32x4_t maxCost = vdupq_n_s32(INT32_MAX);
+    const int32x4_t firstRank = vdupq_n_s32(15 - firstNZ);
+    const int32x4_t lastRank = vdupq_n_s32(15 - last);
+    const uint32x4_t wantNegative = vdupq_n_u32(signbit ? 0xFFFFFFFF : 0);
+    int32x4_t best = maxCost;
+
+    for (int y = 0; y < 4; y++)
+    {
+        int32x4_t c = vmovl_s16(vld1_s16(coeff + y * trSize));
+        int32x4_t r = vmovl_s16(vld1_s16(resi + y * trSize));
+        int32x4_t d = vld1q_s32(deltaU + y * trSize);
+        int32x4_t k = vld1q_s32(rank + 4 * y);
+
+        uint32x4_t nonZero = vtstq_s32(c, c);
+        int32x4_t cost = vbslq_s32(nonZero, vnegq_s32(vabsq_s32(d)), vnegq_s32(d));
+
+        // The first non-zero coefficient must not become zero.
+        uint32x4_t skip = vandq_u32(vceqq_s32(k, firstRank), vceqq_s32(vabsq_s32(c), vdupq_n_s32(1)));
+        skip = vandq_u32(skip, vclezq_s32(d));
+        // A new first coefficient must have the hidden sign.
+        uint32x4_t wrongSign = veorq_u32(vcltzq_s32(r), wantNegative);
+        skip = vorrq_u32(skip, vandq_u32(vcgtq_s32(k, firstRank), wrongSign));
+        skip = vorrq_u32(skip, vcltq_s32(k, lastRank));
+
+        int32x4_t key = vorrq_s32(vshlq_n_s32(cost, 4), k);
+        best = vminq_s32(best, vbslq_s32(skip, maxCost, key));
+    }
+
+    return 15 - (vminvq_s32(best) & 15);
+}
+#endif
+
 /* To minimize the distortion only. No rate is considered */
 uint32_t Quant::signBitHidingHDQ(int16_t* coeff, int32_t* deltaU, uint32_t numSig, const TUEntropyCodingParameters &codeParams, uint32_t log2TrSize)
 {
@@ -312,6 +360,14 @@ uint32_t Quant::signBitHidingHDQ(int16_t* coeff, int32_t* deltaU, uint32_t numSi
 
             if (signbit != (absSum & 0x1)) // compare signbit with sum_parity
             {
+#if defined(__aarch64__) && HAVE_NEON
+                const uint32_t cgPos = scan[cgStartPos];
+                const int hidePos = findSignHidePos_neon(coeff + cgPos, deltaU + cgPos, m_resiDctCoeff + cgPos, trSize,
+                                                         signHideRank[codeParams.scanType], firstNZPosInCG,
+                                                         cg == cgLastScanPos ? lastNZPosInCG : SCAN_SET_SIZE - 1, signbit);
+                const int minPos = scan[cgStartPos + hidePos];
+                int32_t finalChange = (coeff[minPos] && deltaU[minPos] <= 0) ? -1 : 1;
+#else
                 int minCostInc = MAX_INT,  minPos = -1, curCost = MAX_INT;
                 int32_t finalChange = 0, curChange = 0;
                 uint32_t cgFlags = coeffFlag[cg];
@@ -373,6 +429,7 @@ uint32_t Quant::signBitHidingHDQ(int16_t* coeff, int32_t* deltaU, uint32_t numSi
                     }
                     cgFlags>>=1;
                 }
+#endif
 
                 /* do not allow change to violate coeff clamp */
                 if (coeff[minPos] == 32767 || coeff[minPos] == -32768)

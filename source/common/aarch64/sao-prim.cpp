@@ -35,11 +35,11 @@ static inline int8x16_t mask_inactive_elems(const int rem, int8x16_t edge_type)
     // Compute a predicate mask where the bits of an element are 0 if the index
     // is less than the remainder (active), and 1 otherwise.
     const int8x16_t indices = vld1q_s8(quad_reg_byte_indices);
-    int8x16_t pred = vreinterpretq_s8_u8(vcgeq_s8(indices, vdupq_n_s8(rem)));
+    uint8x16_t pred = vcgeq_s8(indices, vdupq_n_s8(rem));
 
-    // Use predicate mask to shift "unused lanes" outside of range [-2, 2]
-    pred = vshlq_n_s8(pred, 3);
-    return veorq_s8(edge_type, pred);
+    // Use predicate mask to set "unused lanes" to a value outside of range [-2, 2].
+    // They may come from sign buffer entries that were never written.
+    return vbslq_s8(pred, vdupq_n_s8(8), edge_type);
 }
 
 /*
@@ -135,56 +135,42 @@ void saoCuStatsBO_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
     const int elem_width = 8;
 #endif
 
-    // Additional temporary buffer for accumulation.
-    int32_t stats_tmp[32] = { 0 };
-    int32_t count_tmp[32] = { 0 };
-
-    // Byte-addressable pointers to buffers, to optimise address calculation.
-    uint8_t *stats_b[2] = {
-        reinterpret_cast<uint8_t *>(stats),
-        reinterpret_cast<uint8_t *>(stats_tmp),
-    };
-    uint8_t *count_b[2] = {
-        reinterpret_cast<uint8_t *>(count),
-        reinterpret_cast<uint8_t *>(count_tmp),
+    // Difference sum in the high half and count in the low half, so that one addition updates both. Two
+    // buffers, as neighbouring pixels are often in the same band.
+    int64_t tmp[2][32] = { { 0 } };
+    uint8_t *tmp_b[2] = {
+        reinterpret_cast<uint8_t *>(tmp[0]),
+        reinterpret_cast<uint8_t *>(tmp[1]),
     };
 
     // Combine shift for index calculation with shift for address calculation.
     const int right_shift = X265_DEPTH - X265_NS::SAO::SAO_BO_BITS;
-    const int left_shift = 2;
+    const int left_shift = 3;
     const int shift = right_shift - left_shift;
-    // Mask out bits 7, 1 & 0 to account for combination of shifts.
-    const int mask = 0x7c;
+    const int mask = 31 << left_shift;
 
-    // Compute statistics into temporary buffers.
     for (int y = 0; y < endY; y++)
     {
-        int x = 0;
-        for (; x + n_elem < endX; x += n_elem)
+        for (int x = 0; x < endX; x += n_elem)
         {
-            uint64_t class_idx_64 =
-                *reinterpret_cast<const uint64_t *>(rec + x) >> shift;
+            const uint64_t class_idx_64 = *reinterpret_cast<const uint64_t *>(rec + x) >> shift;
+            const int n = X265_MIN(n_elem, endX - x);
 
-            for (int i = 0; i < n_elem; ++i)
+            if (n == n_elem)
             {
-                const int idx = i & 1;
-                const int off  = (class_idx_64 >> (i * elem_width)) & mask;
-                *reinterpret_cast<uint32_t*>(stats_b[idx] + off) += diff[x + i];
-                *reinterpret_cast<uint32_t*>(count_b[idx] + off) += 1;
+                for (int i = 0; i < n_elem; ++i)
+                {
+                    const int off = (class_idx_64 >> (i * elem_width)) & mask;
+                    *reinterpret_cast<int64_t *>(tmp_b[i & 1] + off) += diff[x + i] * (INT64_C(1) << 32) + 1;
+                }
             }
-        }
-
-        if (x < endX)
-        {
-            uint64_t class_idx_64 =
-                *reinterpret_cast<const uint64_t *>(rec + x) >> shift;
-
-            for (int i = 0; (i + x) < endX; ++i)
+            else
             {
-                const int idx = i & 1;
-                const int off  = (class_idx_64 >> (i * elem_width)) & mask;
-                *reinterpret_cast<uint32_t*>(stats_b[idx] + off) += diff[x + i];
-                *reinterpret_cast<uint32_t*>(count_b[idx] + off) += 1;
+                for (int i = 0; i < n; ++i)
+                {
+                    const int off = (class_idx_64 >> (i * elem_width)) & mask;
+                    *reinterpret_cast<int64_t *>(tmp_b[i & 1] + off) += diff[x + i] * (INT64_C(1) << 32) + 1;
+                }
             }
         }
 
@@ -192,16 +178,11 @@ void saoCuStatsBO_neon(const int16_t *diff, const pixel *rec, intptr_t stride,
         rec += stride;
     }
 
-    // Reduce temporary buffers to destination using Neon.
-    for (int i = 0; i < 32; i += 4)
+    for (int i = 0; i < 32; i++)
     {
-        int32x4_t s0 = vld1q_s32(stats_tmp + i);
-        int32x4_t s1 = vld1q_s32(stats + i);
-        vst1q_s32(stats + i, vaddq_s32(s0, s1));
-
-        int32x4_t c0 = vld1q_s32(count_tmp + i);
-        int32x4_t c1 = vld1q_s32(count + i);
-        vst1q_s32(count + i, vaddq_s32(c0, c1));
+        const int64_t sum = tmp[0][i] + tmp[1][i];
+        stats[i] += (int32_t)(sum >> 32);
+        count[i] += (int32_t)sum;
     }
 }
 
